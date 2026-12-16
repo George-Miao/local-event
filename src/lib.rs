@@ -4,9 +4,9 @@
 
 extern crate alloc;
 
-use alloc::{collections::BTreeMap, rc::Rc};
+use alloc::{collections::BTreeMap, rc::Rc, vec::Vec};
 use core::{
-    cell::RefCell,
+    cell::{RefCell, RefMut},
     fmt::Debug,
     pin::Pin,
     task::{Context, Poll, Waker},
@@ -40,7 +40,7 @@ struct Inner {
     /// Counter for generating unique listener IDs.
     next_id: usize,
 
-    /// Number of notified listeners that haven't been woken yet.
+    /// Number of registered listeners with an unconsumed notification.
     notified: usize,
 }
 
@@ -48,6 +48,34 @@ struct Inner {
 struct ListenerEntry {
     waker: Option<Waker>,
     notified: bool,
+}
+
+fn notify_waiters(mut inner: RefMut<'_, Inner>, n: usize) {
+    let count = n.min(inner.listeners.len() - inner.notified);
+    if count == 0 {
+        return;
+    }
+
+    inner.notified += count;
+    let mut wakers = inner
+        .listeners
+        .values_mut()
+        .filter(|entry| !entry.notified)
+        .take(count)
+        .filter_map(|entry| {
+            entry.notified = true;
+            entry.waker.take()
+        });
+
+    // Finish marking the entire batch before a wake can reenter the event.
+    // Keep the first waker inline so waking one task doesn't allocate.
+    let first = wakers.next();
+    let rest: Vec<_> = wakers.collect();
+    drop(inner);
+
+    for waker in first.into_iter().chain(rest) {
+        waker.wake();
+    }
 }
 
 impl Event {
@@ -116,30 +144,9 @@ impl Event {
     /// event.notify(5);
     /// ```
     pub fn notify(&self, n: usize) {
-        let mut inner = self.inner.borrow_mut();
-
-        let count = if n == usize::MAX {
-            inner.listeners.len()
-        } else {
-            n.saturating_sub(inner.notified)
-        };
-
-        let mut notified = 0;
-        for entry in inner.listeners.values_mut() {
-            if notified >= count {
-                break;
-            }
-            if entry.notified {
-                continue;
-            }
-            entry.notified = true;
-            if let Some(waker) = entry.waker.take() {
-                waker.wake();
-            }
-            notified += 1;
-        }
-
-        inner.notified += notified;
+        let inner = self.inner.borrow_mut();
+        let count = n.saturating_sub(inner.notified);
+        notify_waiters(inner, count);
     }
 
     /// Notifies a number of active and still waiting listeners.
@@ -156,30 +163,7 @@ impl Event {
     /// event.notify_additional(2);
     /// ```
     pub fn notify_additional(&self, n: usize) {
-        let mut inner = self.inner.borrow_mut();
-
-        let count = if n == usize::MAX {
-            inner.listeners.len()
-        } else {
-            n.min(inner.listeners.len())
-        };
-
-        let mut notified = 0;
-        for entry in inner.listeners.values_mut() {
-            if notified >= count {
-                break;
-            }
-            if entry.notified {
-                continue;
-            }
-            entry.notified = true;
-            if let Some(waker) = entry.waker.take() {
-                waker.wake();
-            }
-            notified += 1;
-        }
-
-        inner.notified += notified;
+        notify_waiters(self.inner.borrow_mut(), n);
     }
 
     /// Notifies all active listeners.
@@ -249,28 +233,14 @@ impl Drop for EventListener {
     fn drop(&mut self) {
         let mut inner = self.event.borrow_mut();
 
-        // Find and remove this listener
         let Some(entry) = inner.listeners.remove(&self.id) else {
             return;
         };
 
-        if !entry.notified || inner.notified == 0 {
-            return;
+        if entry.notified {
+            inner.notified -= 1;
+            notify_waiters(inner, 1);
         }
-
-        inner.notified -= 1;
-
-        let Some(next) = inner.listeners.values_mut().find(|e| !e.notified) else {
-            return;
-        };
-
-        next.notified = true;
-
-        if let Some(waker) = next.waker.take() {
-            waker.wake();
-        }
-
-        inner.notified += 1;
     }
 }
 
