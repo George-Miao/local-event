@@ -290,8 +290,10 @@ impl core::future::Future for EventListener {
             return Poll::Ready(());
         }
 
-        // Store the waker for later notification
-        entry.waker = Some(cx.waker().clone());
+        match &mut entry.waker {
+            Some(waker) => waker.clone_from(cx.waker()),
+            None => entry.waker = Some(cx.waker().clone()),
+        }
 
         Poll::Pending
     }
